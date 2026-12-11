@@ -234,39 +234,63 @@ FOR EACH ROW EXECUTE FUNCTION sazonov_food.check_order_pay_status();
 
 CREATE FUNCTION sazonov_food.check_order_has_items() RETURNS trigger AS $$
 DECLARE
+    v_order_ids uuid[];
     v_order_id uuid;
+    v_order_amount numeric;
+    v_items_amount numeric;
 BEGIN
-    IF TG_TABLE_NAME = 'order' THEN
-        v_order_id := NEW.order_id;
-    ELSE
-        v_order_id := OLD.order_id;
-    END IF;
-
-    IF EXISTS (SELECT 1 FROM sazonov_food."order" WHERE order_id = v_order_id)
-       AND NOT EXISTS (
-           SELECT 1 FROM sazonov_food.order_structure WHERE order_id = v_order_id
-       ) THEN
-        RAISE EXCEPTION 'Заказ должен содержать хотя бы одну позицию';
-    END IF;
-
-    IF TG_TABLE_NAME = 'order' AND TG_OP = 'INSERT' THEN
-        IF NEW.order_amount <> (
-            SELECT round(sum(os.quantity * p.price), 2)
-            FROM sazonov_food.order_structure os
-            JOIN sazonov_food.product p ON p.product_id = os.product_id
-            WHERE os.order_id = v_order_id
-        ) THEN
-            RAISE EXCEPTION 'Стоимость блюд не совпадает с первоначальным составом заказа';
+    IF TG_OP = 'UPDATE' THEN
+        IF TG_TABLE_NAME = 'order' THEN
+            IF OLD.order_id = NEW.order_id AND OLD.order_amount = NEW.order_amount THEN
+                RETURN NULL;
+            END IF;
+        ELSIF OLD.order_id = NEW.order_id AND OLD.product_id = NEW.product_id
+              AND OLD.quantity = NEW.quantity THEN
+            RETURN NULL;
         END IF;
     END IF;
+
+    IF TG_TABLE_NAME = 'order' THEN
+        v_order_ids := ARRAY[NEW.order_id];
+    ELSIF TG_OP = 'INSERT' THEN
+        v_order_ids := ARRAY[NEW.order_id];
+    ELSIF TG_OP = 'DELETE' THEN
+        v_order_ids := ARRAY[OLD.order_id];
+    ELSIF OLD.order_id = NEW.order_id THEN
+        v_order_ids := ARRAY[NEW.order_id];
+    ELSE
+        v_order_ids := ARRAY[OLD.order_id, NEW.order_id];
+    END IF;
+
+    FOREACH v_order_id IN ARRAY v_order_ids LOOP
+        SELECT order_amount INTO v_order_amount
+        FROM sazonov_food."order"
+        WHERE order_id = v_order_id;
+
+        IF FOUND THEN
+            SELECT round(sum(os.quantity * p.price), 2) INTO v_items_amount
+            FROM sazonov_food.order_structure os
+            JOIN sazonov_food.product p ON p.product_id = os.product_id
+            WHERE os.order_id = v_order_id;
+
+            IF v_items_amount IS NULL THEN
+                RAISE EXCEPTION 'Заказ должен содержать хотя бы одну позицию'
+                    USING ERRCODE = '23514';
+            END IF;
+            IF v_order_amount <> v_items_amount THEN
+                RAISE EXCEPTION 'Стоимость блюд не совпадает с составом заказа'
+                    USING ERRCODE = '23514';
+            END IF;
+        END IF;
+    END LOOP;
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER order_has_items_trigger
-AFTER INSERT OR UPDATE OF order_id ON sazonov_food."order"
+AFTER INSERT OR UPDATE OF order_id, order_amount ON sazonov_food."order"
 FOR EACH ROW EXECUTE FUNCTION sazonov_food.check_order_has_items();
 
 CREATE TRIGGER order_structure_has_items_trigger
-AFTER UPDATE OF order_id OR DELETE ON sazonov_food.order_structure
+AFTER INSERT OR UPDATE OR DELETE ON sazonov_food.order_structure
 FOR EACH ROW EXECUTE FUNCTION sazonov_food.check_order_has_items();

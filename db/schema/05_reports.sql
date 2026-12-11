@@ -25,34 +25,58 @@ product_sales AS (
     JOIN sazonov_food.order_structure os ON os.order_id = d.order_id
     GROUP BY d.restaurant_id, os.product_id
 ),
-best_products AS (
-    SELECT DISTINCT ON (ps.restaurant_id)
-           ps.restaurant_id, p.product_name
+product_max AS (
+    SELECT restaurant_id, max(quantity_sold) AS quantity_sold
+    FROM product_sales
+    GROUP BY restaurant_id
+),
+product_leaders AS (
+    SELECT ps.restaurant_id, array_agg(ps.product_id) AS ids
     FROM product_sales ps
-    JOIN sazonov_food.product p ON p.product_id = ps.product_id
-    ORDER BY ps.restaurant_id, ps.quantity_sold DESC, random()
+    JOIN product_max pm ON pm.restaurant_id = ps.restaurant_id
+        AND pm.quantity_sold = ps.quantity_sold
+    GROUP BY ps.restaurant_id
+),
+best_products AS (
+    SELECT restaurant_id,
+           ids[CASE WHEN array_length(ids, 1) = 1 THEN 1
+                    ELSE 1 + floor(random() * array_length(ids, 1))::integer END] AS product_id
+    FROM product_leaders
 ),
 client_sales AS (
     SELECT restaurant_id, client_id, count(*) AS order_count
     FROM delivered
     GROUP BY restaurant_id, client_id
 ),
-best_clients AS (
-    SELECT DISTINCT ON (cs.restaurant_id)
-           cs.restaurant_id, c.login
+client_max AS (
+    SELECT restaurant_id, max(order_count) AS order_count
+    FROM client_sales
+    GROUP BY restaurant_id
+),
+client_leaders AS (
+    SELECT cs.restaurant_id, array_agg(cs.client_id) AS ids
     FROM client_sales cs
-    JOIN sazonov_food.client c ON c.client_id = cs.client_id
-    ORDER BY cs.restaurant_id, cs.order_count DESC, random()
+    JOIN client_max cm ON cm.restaurant_id = cs.restaurant_id
+        AND cm.order_count = cs.order_count
+    GROUP BY cs.restaurant_id
+),
+best_clients AS (
+    SELECT restaurant_id,
+           ids[CASE WHEN array_length(ids, 1) = 1 THEN 1
+                    ELSE 1 + floor(random() * array_length(ids, 1))::integer END] AS client_id
+    FROM client_leaders
 )
 SELECT r.restaurant_name,
-       bp.product_name,
-       rt.total_amount,
-       rt.avg_amount,
-       bc.login
+       p.product_name,
+       coalesce(rt.total_amount, 0),
+       coalesce(rt.avg_amount, 0),
+       c.login
 FROM sazonov_food.restaurant r
 LEFT JOIN restaurant_totals rt ON rt.restaurant_id = r.restaurant_id
 LEFT JOIN best_products bp ON bp.restaurant_id = r.restaurant_id
-LEFT JOIN best_clients bc ON bc.restaurant_id = r.restaurant_id;
+LEFT JOIN best_clients bc ON bc.restaurant_id = r.restaurant_id
+LEFT JOIN sazonov_food.product p ON p.product_id = bp.product_id
+LEFT JOIN sazonov_food.client c ON c.client_id = bc.client_id;
 END;
 $$ LANGUAGE plpgsql;
 
@@ -81,8 +105,7 @@ order_totals AS (
     GROUP BY date_trunc('month', delivery_timestamp)
 ),
 salary_totals AS (
-    SELECT date '0001-01-01' + (year - 1) * interval '1 year'
-           + (month - 1) * interval '1 month' AS month_start,
+    SELECT make_date(year, month, 1) AS month_start,
            sum(amount) AS courier_pay
     FROM sazonov_food.courier_pay
     GROUP BY year, month
@@ -105,14 +128,7 @@ month_with_previous AS (
            courier_pay
     FROM monthly
 )
-SELECT CASE
-           WHEN extract(year from month_start) < 10 THEN '000'
-           WHEN extract(year from month_start) < 100 THEN '00'
-           WHEN extract(year from month_start) < 1000 THEN '0'
-           ELSE ''
-       END || extract(year from month_start)::text || '-'
-       || CASE WHEN extract(month from month_start) < 10 THEN '0' ELSE '' END
-       || extract(month from month_start)::text AS year_month,
+SELECT to_char(month_start, 'YYYY-MM') AS year_month,
        sum_no_commission,
        sum_with_commission,
        commission,
